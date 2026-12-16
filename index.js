@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import 'dotenv/config';
 import { MongoClient, ObjectId } from 'mongodb';
+import Stripe from 'stripe';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 
 const app = express();
@@ -27,6 +28,7 @@ const CATEGORIES = [
 const ITEM_STATUSES = ['pending', 'approved', 'rejected', 'inactive'];
 const FREE_ITEM_LIMIT = 3;
 
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 const jwks = createRemoteJWKSet(new URL(`${authUrl}/api/auth/jwks`));
 
 app.use((req, res, next) => {
@@ -868,6 +870,34 @@ app.delete(
       { $set: { status: 'cancelled' } },
     );
     res.send({ deleted: true });
+  },
+);
+
+// Read-only on purpose: there is no route that creates or edits payment records
+app.get(
+  '/api/admin/transactions',
+  verifyToken,
+  verifyAdmin,
+  async (req, res) => {
+    const result = await transactions
+      .aggregate([
+        { $sort: { createdAt: -1 } },
+        { $limit: 200 },
+        {
+          $lookup: {
+            from: 'user',
+            localField: 'vendorId',
+            foreignField: '_id',
+            as: 'vendor',
+            pipeline: [
+              { $project: { name: 1, email: 1, businessName: 1, image: 1 } },
+            ],
+          },
+        },
+        { $unwind: { path: '$vendor', preserveNullAndEmptyArrays: true } },
+      ])
+      .toArray();
+    res.send(result);
   },
 );
 
