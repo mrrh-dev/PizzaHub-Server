@@ -155,6 +155,63 @@ const publicItemStages = [
   { $match: { 'vendor.isBlocked': { $ne: true } } },
 ];
 
+// Orders joined with the item, the customer and the vendor
+const orderLookups = (match) => [
+  { $match: match },
+  { $sort: { createdAt: -1 } },
+  {
+    $lookup: {
+      from: 'menuItems',
+      localField: 'itemId',
+      foreignField: '_id',
+      as: 'item',
+      pipeline: [
+        { $project: { itemName: 1, images: 1, price: 1, category: 1 } },
+      ],
+    },
+  },
+  { $unwind: '$item' },
+  {
+    $lookup: {
+      from: 'user',
+      localField: 'customerId',
+      foreignField: '_id',
+      as: 'customer',
+      pipeline: [{ $project: { name: 1, email: 1, image: 1 } }],
+    },
+  },
+  { $unwind: '$customer' },
+  {
+    $lookup: {
+      from: 'user',
+      localField: 'vendorId',
+      foreignField: '_id',
+      as: 'vendor',
+      pipeline: [{ $project: { name: 1, businessName: 1, image: 1 } }],
+    },
+  },
+  { $unwind: '$vendor' },
+];
+
+// Checks a menu item body and returns only the fields a vendor may set
+const cleanItem = (b) => {
+  if (!CATEGORIES.includes(b.category))
+    throw bad(400, 'category: choose one of the listed categories');
+  const price = Number(b.price);
+  if (!(price > 0 && price <= 1000))
+    throw bad(400, 'price: must be above 0 and at most 1000');
+  if (!Array.isArray(b.images) || b.images.length < 1 || b.images.length > 5)
+    throw bad(400, 'images: add between 1 and 5 images');
+  return {
+    itemName: text(b.itemName, 2, 80, 'itemName'),
+    category: b.category,
+    description: text(b.description, 10, 1000, 'description'),
+    price,
+    location: text(b.location, 2, 80, 'location'),
+    images: b.images.map(imageUrl),
+  };
+};
+
 // ---------- auth (Better Auth JWT) ----------
 // Checks the JWT signature, issuer and expiry, then loads the user. The role always comes from the database.
 const verifyToken = async (req, res, next) => {
@@ -565,6 +622,37 @@ app.delete(
       );
     await items.deleteOne({ _id: item._id });
     res.send({ deleted: true });
+  },
+);
+
+// ---------- vendor: orders ----------
+app.get('/api/vendor/orders', verifyToken, verifyVendor, async (req, res) => {
+  res.send(
+    await orders.aggregate(orderLookups({ vendorId: req.user._id })).toArray(),
+  );
+});
+
+// Accept or reject, once, and only while the order is pending
+app.patch(
+  '/api/vendor/orders/:id',
+  verifyToken,
+  verifyVendor,
+  async (req, res) => {
+    const { status } = req.body;
+    if (!['accepted', 'rejected'].includes(status))
+      throw bad(400, 'status: must be accepted or rejected');
+    const query = { _id: oid(req.params.id), vendorId: req.user._id };
+    const result = await orders.findOneAndUpdate(
+      { ...query, status: 'pending' },
+      { $set: { status } },
+      { returnDocument: 'after' },
+    );
+    if (!result) {
+      const existing = await orders.findOne(query);
+      if (!existing) throw bad(404, 'Order not found');
+      throw bad(409, `This order was already ${existing.status}`);
+    }
+    res.send(result);
   },
 );
 
