@@ -656,6 +656,89 @@ app.patch(
   },
 );
 
+// ---------- vendor: subscription (Stripe) ----------
+app.get(
+  '/api/vendor/subscription',
+  verifyToken,
+  verifyVendor,
+  async (req, res) => {
+    const premium = isPremium(req.user);
+    res.send({
+      plan: premium ? 'premium' : 'free',
+      expiresAt: premium ? req.user.subscriptionExpiresAt : null,
+      cancelling: premium && !!req.user.subscriptionCancelling,
+      activeItems: await activeItemCount(req.user._id),
+      itemLimit: premium ? null : FREE_ITEM_LIMIT,
+      transactions: await transactions
+        .find({ vendorId: req.user._id })
+        .sort({ createdAt: -1 })
+        .limit(10)
+        .toArray(),
+    });
+  },
+);
+
+// The vendor id comes from the verified token, so nobody can start a session for another vendor
+app.post(
+  '/api/vendor/subscription/checkout',
+  verifyToken,
+  verifyVendor,
+  async (req, res) => {
+    if (isPremium(req.user) && !req.user.subscriptionCancelling)
+      throw bad(409, 'You already have an active Premium plan');
+    const vendorId = String(req.user._id);
+    const session = await stripe.checkout.sessions.create({
+      mode: 'subscription',
+      customer_email: req.user.email,
+      client_reference_id: vendorId,
+      metadata: { vendorId },
+      subscription_data: { metadata: { vendorId } },
+      line_items: [
+        {
+          quantity: 1,
+          price_data: {
+            currency: 'usd',
+            unit_amount: 900,
+            recurring: { interval: 'month' },
+            product_data: {
+              name: 'PizzaHub Premium',
+              description:
+                'Unlimited menu items, Premium badge and featured placement',
+            },
+          },
+        },
+      ],
+      success_url: `${authUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${authUrl}/payment/cancel`,
+    });
+    res.send({ url: session.url });
+  },
+);
+
+// Premium stays until the paid period ends. Stripe then sends customer.subscription.deleted.
+app.post(
+  '/api/vendor/subscription/cancel',
+  verifyToken,
+  verifyVendor,
+  async (req, res) => {
+    if (!isPremium(req.user))
+      throw bad(409, 'You do not have an active Premium plan');
+    const last = await transactions.findOne(
+      { vendorId: req.user._id, status: 'paid' },
+      { sort: { createdAt: -1 } },
+    );
+    if (!last) throw bad(404, 'No subscription found');
+    await stripe.subscriptions.update(last.stripeSubscriptionId, {
+      cancel_at_period_end: true,
+    });
+    await users.updateOne(
+      { _id: req.user._id },
+      { $set: { subscriptionCancelling: true } },
+    );
+    res.send({ cancelling: true, expiresAt: req.user.subscriptionExpiresAt });
+  },
+);
+
 app.get('/', (req, res) => {
   res.send({ name: 'PizzaHub API', status: 'ok' });
 });
