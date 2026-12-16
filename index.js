@@ -363,6 +363,99 @@ app.get('/api/menu/:id', verifyToken, async (req, res) => {
   res.send(item);
 });
 
+// ---------- customer: orders ----------
+app.post('/api/orders', verifyToken, verifyCustomer, async (req, res) => {
+  const { itemId, deliveryDate, deliveryAddress, message = '' } = req.body;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(deliveryDate))
+    throw bad(400, 'deliveryDate: use a valid date');
+  if (deliveryDate < new Date().toISOString().slice(0, 10))
+    throw bad(400, 'deliveryDate: cannot be in the past');
+  const address = text(deliveryAddress, 5, 250, 'deliveryAddress');
+  const note = text(message, 0, 500, 'message');
+
+  const [item] = await items
+    .aggregate([{ $match: { _id: oid(itemId) } }, ...vendorLookup])
+    .toArray();
+  if (!item || item.status !== 'approved' || item.vendor.isBlocked)
+    throw bad(404, 'This item is not available for ordering');
+  if (String(item.vendorId) === String(req.user._id))
+    throw bad(403, 'You cannot order your own item');
+
+  const duplicate = await orders.findOne({
+    customerId: req.user._id,
+    itemId: item._id,
+    deliveryDate,
+    status: { $in: ['pending', 'accepted'] },
+  });
+  if (duplicate)
+    throw bad(
+      409,
+      'You already have an active order for this item on that date',
+    );
+
+  const order = {
+    itemId: item._id,
+    vendorId: item.vendorId,
+    customerId: req.user._id, // from the verified token, never from the request body
+    deliveryDate,
+    deliveryAddress: address,
+    message: note,
+    status: 'pending',
+    createdAt: new Date(),
+  };
+  const result = await orders.insertOne(order);
+  res.status(201).send({ id: result.insertedId, ...order });
+});
+
+app.get('/api/orders/mine', verifyToken, verifyCustomer, async (req, res) => {
+  res.send(
+    await orders
+      .aggregate(orderLookups({ customerId: req.user._id }))
+      .toArray(),
+  );
+});
+
+app.patch(
+  '/api/orders/:id/cancel',
+  verifyToken,
+  verifyCustomer,
+  async (req, res) => {
+    const query = { _id: oid(req.params.id), customerId: req.user._id };
+    const result = await orders.findOneAndUpdate(
+      { ...query, status: 'pending' },
+      { $set: { status: 'cancelled' } },
+      { returnDocument: 'after' },
+    );
+    if (!result) {
+      const existing = await orders.findOne(query);
+      if (!existing) throw bad(404, 'Order not found');
+      throw bad(
+        409,
+        `Only pending orders can be cancelled (this one is ${existing.status})`,
+      );
+    }
+    res.send(result);
+  },
+);
+
+app.get(
+  '/api/customer/overview',
+  verifyToken,
+  verifyCustomer,
+  async (req, res) => {
+    const byStatus = await countBy(orders, 'status', {
+      customerId: req.user._id,
+    });
+    res.send({
+      total: sum(byStatus),
+      pending: byStatus.pending ?? 0,
+      accepted: byStatus.accepted ?? 0,
+      rejected: byStatus.rejected ?? 0,
+      cancelled: byStatus.cancelled ?? 0,
+    });
+  },
+);
+
 // ---------- vendor: menu items ----------
 const activeItemCount = (vendorId, excludeId) =>
   items.countDocuments({
