@@ -19,6 +19,7 @@ const CATEGORIES = [
   'Sides & Appetizers',
   'Beverages & Desserts',
 ];
+const FREE_ITEM_LIMIT = 3;
 
 const jwks = createRemoteJWKSet(new URL(`${authUrl}/api/auth/jwks`));
 
@@ -738,6 +739,128 @@ app.post(
     res.send({ cancelling: true, expiresAt: req.user.subscriptionExpiresAt });
   },
 );
+
+// ---------- Stripe webhook ----------
+// Premium is switched on, renewed or switched off ONLY here, after Stripe's signature is verified.
+const periodEnd = (sub) =>
+  new Date(sub.items.data[0].current_period_end * 1000);
+
+const setPremium = (vendorId, sub) =>
+  users.updateOne(
+    { _id: oid(vendorId), role: 'vendor' },
+    {
+      $set: {
+        subscriptionPlan: 'premium',
+        subscriptionExpiresAt: periodEnd(sub),
+        subscriptionCancelling: sub.cancel_at_period_end,
+      },
+    },
+  );
+
+const setFree = (vendorId) =>
+  users.updateOne(
+    { _id: oid(vendorId) },
+    {
+      $set: {
+        subscriptionPlan: 'free',
+        subscriptionExpiresAt: null,
+        subscriptionCancelling: false,
+      },
+    },
+  );
+
+// Stripe may send the same event twice, so the unique stripeInvoiceId makes this safe to repeat
+const saveTransaction = (tx) =>
+  transactions.updateOne(
+    { stripeInvoiceId: tx.stripeInvoiceId },
+    { $setOnInsert: { plan: 'premium', createdAt: new Date(), ...tx } },
+    { upsert: true },
+  );
+
+async function stripeWebhook(req, res) {
+  let event;
+  try {
+    event = stripe.webhooks.constructEvent(
+      req.body,
+      req.headers['stripe-signature'],
+      process.env.STRIPE_WEBHOOK_SECRET,
+    );
+  } catch {
+    return res.status(400).send({ error: 'Invalid webhook signature' });
+  }
+
+  const object = event.data.object;
+
+  // First payment
+  if (event.type === 'checkout.session.completed') {
+    const vendorId = object.metadata?.vendorId;
+    if (
+      object.mode === 'subscription' &&
+      object.payment_status === 'paid' &&
+      vendorId
+    ) {
+      const sub = await stripe.subscriptions.retrieve(object.subscription);
+      await setPremium(vendorId, sub);
+      await saveTransaction({
+        vendorId: oid(vendorId),
+        amount: object.amount_total / 100,
+        currency: object.currency,
+        stripeSessionId: object.id,
+        stripeSubscriptionId: sub.id,
+        stripeInvoiceId: object.invoice ?? `session_${object.id}`,
+        status: 'paid',
+      });
+    }
+  }
+
+  // Renewals (the first invoice is handled above) and failed payments
+  if (
+    event.type === 'invoice.paid' ||
+    event.type === 'invoice.payment_failed'
+  ) {
+    const subId = object.parent?.subscription_details?.subscription;
+    const paid = event.type === 'invoice.paid';
+    if (subId && !(paid && object.billing_reason !== 'subscription_cycle')) {
+      const sub = await stripe.subscriptions.retrieve(
+        typeof subId === 'string' ? subId : subId.id,
+      );
+      if (sub.metadata.vendorId) {
+        if (paid) await setPremium(sub.metadata.vendorId, sub);
+        await saveTransaction({
+          vendorId: oid(sub.metadata.vendorId),
+          amount: (paid ? object.amount_paid : object.amount_due) / 100,
+          currency: object.currency,
+          stripeSubscriptionId: sub.id,
+          stripeInvoiceId: object.id,
+          status: paid ? 'paid' : 'failed',
+        });
+      }
+    }
+  }
+
+  // Cancelled from the Stripe side, or the flag for "ends at period end" changed
+  if (
+    event.type === 'customer.subscription.updated' &&
+    object.metadata.vendorId
+  ) {
+    if (['active', 'trialing'].includes(object.status))
+      await setPremium(object.metadata.vendorId, object);
+    else if (
+      ['canceled', 'unpaid', 'incomplete_expired'].includes(object.status)
+    )
+      await setFree(object.metadata.vendorId);
+  }
+
+  // The paid period is over
+  if (
+    event.type === 'customer.subscription.deleted' &&
+    object.metadata.vendorId
+  ) {
+    await setFree(object.metadata.vendorId);
+  }
+
+  res.send({ received: true });
+}
 
 app.get('/', (req, res) => {
   res.send({ name: 'PizzaHub API', status: 'ok' });
