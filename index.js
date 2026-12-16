@@ -351,6 +351,18 @@ app.get('/api/stats', async (req, res) => {
   res.send({ items: row?.items ?? 0, restaurants: row?.restaurants ?? 0 });
 });
 
+// Item details is a private page. Unpublished items are visible only to their vendor and admins.
+app.get('/api/menu/:id', verifyToken, async (req, res) => {
+  const [item] = await items
+    .aggregate([{ $match: { _id: oid(req.params.id) } }, ...vendorLookup])
+    .toArray();
+  const isOwner = item && String(item.vendorId) === String(req.user._id);
+  const isPublic = item && item.status === 'approved' && !item.vendor.isBlocked;
+  if (!item || !(isPublic || isOwner || req.user.role === 'admin'))
+    throw bad(404, 'This menu item does not exist');
+  res.send(item);
+});
+
 app.get('/', (req, res) => {
   res.send({ name: 'PizzaHub API', status: 'ok' });
 });
