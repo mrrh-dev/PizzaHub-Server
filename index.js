@@ -24,6 +24,7 @@ const CATEGORIES = [
   'Sides & Appetizers',
   'Beverages & Desserts',
 ];
+const ITEM_STATUSES = ['pending', 'approved', 'rejected', 'inactive'];
 const FREE_ITEM_LIMIT = 3;
 
 const jwks = createRemoteJWKSet(new URL(`${authUrl}/api/auth/jwks`));
@@ -742,6 +743,131 @@ app.post(
       { $set: { subscriptionCancelling: true } },
     );
     res.send({ cancelling: true, expiresAt: req.user.subscriptionExpiresAt });
+  },
+);
+
+// ---------- admin ----------
+const userView = (u) => ({ ...profileView(u), isBlocked: !!u.isBlocked });
+
+app.get('/api/admin/users', verifyToken, verifyAdmin, async (req, res) => {
+  const { role } = req.query;
+  if (role && !['vendor', 'customer', 'admin'].includes(role))
+    throw bad(400, 'role: unknown role');
+  const search = String(req.query.q ?? '')
+    .trim()
+    .slice(0, 80);
+
+  const filter = {};
+  if (role) filter.role = role;
+  if (search)
+    filter.$or = ['name', 'email'].map((field) => ({
+      [field]: { $regex: escapeRegex(search), $options: 'i' },
+    }));
+
+  const result = await users
+    .find(filter)
+    .sort({ createdAt: -1 })
+    .limit(200)
+    .toArray();
+  res.send(result.map(userView));
+});
+
+app.get('/api/admin/users/:id', verifyToken, verifyAdmin, async (req, res) => {
+  const id = oid(req.params.id);
+  const user = await users.findOne({ _id: id });
+  if (!user) throw bad(404, 'User not found');
+  const [itemCount, orderCount] = await Promise.all([
+    items.countDocuments({ vendorId: id }),
+    orders.countDocuments(
+      user.role === 'vendor' ? { vendorId: id } : { customerId: id },
+    ),
+  ]);
+  res.send({ ...userView(user), itemCount, orderCount });
+});
+
+app.patch(
+  '/api/admin/users/:id/block',
+  verifyToken,
+  verifyAdmin,
+  async (req, res) => {
+    const { blocked } = req.body;
+    if (typeof blocked !== 'boolean')
+      throw bad(400, 'blocked: must be true or false');
+    const target = await users.findOne({ _id: oid(req.params.id) });
+    if (!target) throw bad(404, 'User not found');
+    if (target.role === 'admin')
+      throw bad(403, 'Admin accounts cannot be blocked');
+    await users.updateOne(
+      { _id: target._id },
+      { $set: { isBlocked: blocked } },
+    );
+    res.send(userView({ ...target, isBlocked: blocked }));
+  },
+);
+
+app.get('/api/admin/menu-items', verifyToken, verifyAdmin, async (req, res) => {
+  const { status } = req.query;
+  if (status && !ITEM_STATUSES.includes(status))
+    throw bad(400, 'status: unknown status');
+  const search = String(req.query.q ?? '')
+    .trim()
+    .slice(0, 80);
+
+  const match = {};
+  if (status) match.status = status;
+  if (search) {
+    const rx = { $regex: escapeRegex(search), $options: 'i' };
+    match.$or = [
+      { itemName: rx },
+      { category: rx },
+      { location: rx },
+      { 'vendor.name': rx },
+      { 'vendor.businessName': rx },
+    ];
+  }
+  res.send(
+    await items
+      .aggregate([
+        ...vendorLookup,
+        { $match: match },
+        { $sort: { createdAt: -1 } },
+        { $limit: 200 },
+      ])
+      .toArray(),
+  );
+});
+
+app.patch(
+  '/api/admin/menu-items/:id/status',
+  verifyToken,
+  verifyAdmin,
+  async (req, res) => {
+    const { status } = req.body;
+    if (!ITEM_STATUSES.includes(status))
+      throw bad(400, 'status: unknown status');
+    const result = await items.findOneAndUpdate(
+      { _id: oid(req.params.id) },
+      { $set: { status } },
+      { returnDocument: 'after' },
+    );
+    if (!result) throw bad(404, 'Menu item not found');
+    res.send(result);
+  },
+);
+
+app.delete(
+  '/api/admin/menu-items/:id',
+  verifyToken,
+  verifyAdmin,
+  async (req, res) => {
+    const id = oid(req.params.id);
+    const { deletedCount } = await items.deleteOne({ _id: id });
+    if (!deletedCount) throw bad(404, 'Menu item not found');
+    await orders.updateMany(
+      { itemId: id, status: 'pending' },
+      { $set: { status: 'cancelled' } },
+    );
+    res.send({ deleted: true });
   },
 );
 
