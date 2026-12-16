@@ -363,6 +363,118 @@ app.get('/api/menu/:id', verifyToken, async (req, res) => {
   res.send(item);
 });
 
+// ---------- vendor: menu items ----------
+const activeItemCount = (vendorId, excludeId) =>
+  items.countDocuments({
+    vendorId,
+    status: { $in: ['pending', 'approved'] },
+    ...(excludeId && { _id: { $ne: excludeId } }),
+  });
+
+// Free vendors can have 3 active (pending or approved) items. Premium is unlimited.
+const assertCanActivate = async (user, excludeId) => {
+  if (isPremium(user)) return;
+  if ((await activeItemCount(user._id, excludeId)) >= FREE_ITEM_LIMIT) {
+    throw bad(
+      403,
+      `The Free plan allows up to ${FREE_ITEM_LIMIT} active items. Upgrade to Premium to add more.`,
+      'PLAN_LIMIT',
+    );
+  }
+};
+
+// Loads an item only if the signed-in vendor owns it
+const ownedItem = async (req) => {
+  const item = await items.findOne({
+    _id: oid(req.params.id),
+    vendorId: req.user._id,
+  });
+  if (!item) throw bad(404, 'Menu item not found');
+  return item;
+};
+
+app.get('/api/vendor/items', verifyToken, verifyVendor, async (req, res) => {
+  res.send(
+    await items
+      .find({ vendorId: req.user._id })
+      .sort({ createdAt: -1 })
+      .toArray(),
+  );
+});
+
+app.post('/api/vendor/items', verifyToken, verifyVendor, async (req, res) => {
+  const data = cleanItem(req.body);
+  await assertCanActivate(req.user);
+  const item = {
+    ...data,
+    vendorId: req.user._id,
+    status: 'pending',
+    createdAt: new Date(),
+  };
+  const result = await items.insertOne(item);
+  res.status(201).send({ _id: result.insertedId, ...item });
+});
+
+// Edited items go back to review, unless the vendor has paused them
+app.patch(
+  '/api/vendor/items/:id',
+  verifyToken,
+  verifyVendor,
+  async (req, res) => {
+    const item = await ownedItem(req);
+    const data = cleanItem(req.body);
+    const status = item.status === 'inactive' ? 'inactive' : 'pending';
+    if (item.status === 'rejected') await assertCanActivate(req.user, item._id);
+    await items.updateOne({ _id: item._id }, { $set: { ...data, status } });
+    res.send({ ...item, ...data, status });
+  },
+);
+
+// Vendors can pause an approved item or resume a paused one
+app.patch(
+  '/api/vendor/items/:id/availability',
+  verifyToken,
+  verifyVendor,
+  async (req, res) => {
+    const { available } = req.body;
+    if (typeof available !== 'boolean')
+      throw bad(400, 'available: must be true or false');
+    const item = await ownedItem(req);
+    if (item.status !== (available ? 'inactive' : 'approved')) {
+      throw bad(
+        409,
+        available
+          ? 'Only paused items can be made available again'
+          : 'Only approved items can be paused',
+      );
+    }
+    if (available) await assertCanActivate(req.user, item._id);
+    const status = available ? 'approved' : 'inactive';
+    await items.updateOne({ _id: item._id }, { $set: { status } });
+    res.send({ ...item, status });
+  },
+);
+
+app.delete(
+  '/api/vendor/items/:id',
+  verifyToken,
+  verifyVendor,
+  async (req, res) => {
+    const item = await ownedItem(req);
+    const activeOrders = await orders.countDocuments({
+      itemId: item._id,
+      status: { $in: ['pending', 'accepted'] },
+    });
+    if (activeOrders)
+      throw bad(
+        409,
+        'This item has active orders. Resolve them before deleting it.',
+      );
+    await items.deleteOne({ _id: item._id });
+    res.send({ deleted: true });
+  },
+);
+
 app.get('/', (req, res) => {
   res.send({ name: 'PizzaHub API', status: 'ok' });
 });
