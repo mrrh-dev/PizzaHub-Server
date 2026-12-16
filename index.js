@@ -9,6 +9,11 @@ const port = process.env.PORT || 5000;
 
 // middlewire
 app.use(cors());
+app.post(
+  '/api/webhooks/stripe',
+  express.raw({ type: 'application/json' }),
+  stripeWebhook,
+);
 app.use(express.json());
 
 const CATEGORIES = [
