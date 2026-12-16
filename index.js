@@ -38,7 +38,9 @@ export async function connectToMongoDB() {
     console.dir(err);
   }
 }
-connectToMongoDB();
+const connectedClient = await connectToMongoDB();
+const database = connectedClient.db(process.env.MONGODB_DB || 'pizza_hub');
+const users = database.collection('user'); // Better Auth's user collection
 
 app.get('/', (req, res) => {
   res.send({ name: 'PizzaHub API', status: 'ok' });
