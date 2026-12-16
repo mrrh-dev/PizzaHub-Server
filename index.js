@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import 'dotenv/config';
 import { MongoClient, ObjectId } from 'mongodb';
+import { createRemoteJWKSet, jwtVerify } from 'jose';
 
 const app = express();
 const port = process.env.PORT || 5000;
@@ -9,6 +10,17 @@ const port = process.env.PORT || 5000;
 // middlewire
 app.use(cors());
 app.use(express.json());
+
+const CATEGORIES = [
+  'Classic Pizzas',
+  'Vegetarian Pizzas',
+  'Meat Lovers',
+  'Specialty / Gourmet Pizzas',
+  'Sides & Appetizers',
+  'Beverages & Desserts',
+];
+
+const jwks = createRemoteJWKSet(new URL(`${authUrl}/api/auth/jwks`));
 
 app.use((req, res, next) => {
   req.body ??= {};
@@ -95,6 +107,54 @@ const countBy = async (collection, field, match = {}) => {
   return Object.fromEntries(rows.map((r) => [r._id, r.count]));
 };
 
+// Joins the vendor onto each menu item
+const vendorLookup = [
+  {
+    $lookup: {
+      from: 'user',
+      localField: 'vendorId',
+      foreignField: '_id',
+      as: 'vendor',
+      pipeline: [
+        {
+          $project: {
+            name: 1,
+            businessName: 1,
+            image: 1,
+            isBlocked: 1,
+            subscriptionPlan: 1,
+            subscriptionExpiresAt: 1,
+          },
+        },
+      ],
+    },
+  },
+  { $unwind: '$vendor' },
+  {
+    $addFields: {
+      'vendor.isPremium': {
+        $and: [
+          { $eq: ['$vendor.subscriptionPlan', 'premium'] },
+          { $gt: ['$vendor.subscriptionExpiresAt', '$$NOW'] },
+        ],
+      },
+    },
+  },
+  {
+    $project: {
+      'vendor.subscriptionPlan': 0,
+      'vendor.subscriptionExpiresAt': 0,
+    },
+  },
+];
+
+// Approved items from vendors who are not blocked: the only items the public can see
+const publicItemStages = [
+  { $match: { status: 'approved' } },
+  ...vendorLookup,
+  { $match: { 'vendor.isBlocked': { $ne: true } } },
+];
+
 // ---------- auth (Better Auth JWT) ----------
 // Checks the JWT signature, issuer and expiry, then loads the user. The role always comes from the database.
 const verifyToken = async (req, res, next) => {
@@ -180,6 +240,115 @@ app.patch('/api/me', verifyToken, async (req, res) => {
     { $set: { ...update, updatedAt: new Date() } },
   );
   res.send(profileView(await users.findOne({ _id: req.user._id })));
+});
+
+// ---------- public menu ----------
+app.get('/api/menu', async (req, res) => {
+  const { category, sort = 'newest' } = req.query;
+  if (category && !CATEGORIES.includes(category))
+    throw bad(400, 'category: unknown category');
+  const sortBy = {
+    newest: { createdAt: -1, _id: 1 },
+    price_asc: { price: 1, _id: 1 },
+    price_desc: { price: -1, _id: 1 },
+  }[sort];
+  if (!sortBy) throw bad(400, 'sort: use newest, price_asc or price_desc');
+
+  const page = Math.max(1, parseInt(req.query.page) || 1);
+  const limit = Math.min(48, Math.max(1, parseInt(req.query.limit) || 12));
+  const search = String(req.query.q ?? '')
+    .trim()
+    .slice(0, 80);
+  const minPrice = parseFloat(req.query.minPrice);
+  const maxPrice = parseFloat(req.query.maxPrice);
+
+  const match = {};
+  if (category) match.category = category;
+  if (req.query.location)
+    match.location = {
+      $regex: `^${escapeRegex(String(req.query.location))}$`,
+      $options: 'i',
+    };
+  if (!Number.isNaN(minPrice) || !Number.isNaN(maxPrice)) {
+    match.price = {};
+    if (!Number.isNaN(minPrice)) match.price.$gte = minPrice;
+    if (!Number.isNaN(maxPrice)) match.price.$lte = maxPrice;
+  }
+  if (search) {
+    const rx = { $regex: escapeRegex(search), $options: 'i' };
+    match.$or = [
+      { itemName: rx },
+      { description: rx },
+      { location: rx },
+      { 'vendor.name': rx },
+      { 'vendor.businessName': rx },
+    ];
+  }
+
+  const [result] = await items
+    .aggregate([
+      ...publicItemStages,
+      { $match: match },
+      {
+        $facet: {
+          data: [
+            { $sort: sortBy },
+            { $skip: (page - 1) * limit },
+            { $limit: limit },
+          ],
+          total: [{ $count: 'n' }],
+        },
+      },
+    ])
+    .toArray();
+
+  const total = result.total[0]?.n ?? 0;
+  res.send({
+    items: result.data,
+    total,
+    page,
+    pages: Math.max(1, Math.ceil(total / limit)),
+  });
+});
+
+// Premium vendors come first
+app.get('/api/menu/featured', async (req, res) => {
+  const result = await items
+    .aggregate([
+      ...publicItemStages,
+      { $sort: { 'vendor.isPremium': -1, createdAt: -1 } },
+      { $limit: 6 },
+    ])
+    .toArray();
+  res.send(result);
+});
+
+app.get('/api/menu/locations', async (req, res) => {
+  const rows = await items
+    .aggregate([
+      ...publicItemStages,
+      { $group: { _id: '$location' } },
+      { $sort: { _id: 1 } },
+    ])
+    .toArray();
+  res.send(rows.map((r) => r._id));
+});
+
+app.get('/api/stats', async (req, res) => {
+  const [row] = await items
+    .aggregate([
+      ...publicItemStages,
+      {
+        $group: {
+          _id: null,
+          items: { $sum: 1 },
+          vendors: { $addToSet: '$vendorId' },
+        },
+      },
+      { $project: { _id: 0, items: 1, restaurants: { $size: '$vendors' } } },
+    ])
+    .toArray();
+  res.send({ items: row?.items ?? 0, restaurants: row?.restaurants ?? 0 });
 });
 
 app.get('/', (req, res) => {
