@@ -25,6 +25,13 @@ const CATEGORIES = [
   'Sides & Appetizers',
   'Beverages & Desserts',
 ];
+// Featured only showcases whole pizzas, never sides, drinks or desserts.
+const PIZZA_CATEGORIES = [
+  'Classic Pizzas',
+  'Vegetarian Pizzas',
+  'Meat Lovers',
+  'Specialty / Gourmet Pizzas',
+];
 const ITEM_STATUSES = ['pending', 'approved', 'rejected', 'inactive'];
 const FREE_ITEM_LIMIT = 3;
 
@@ -367,11 +374,12 @@ app.get('/api/menu', async (req, res) => {
   });
 });
 
-// Premium vendors come first
+// Premium vendors come first; only pizza categories are eligible for featured placement
 app.get('/api/menu/featured', async (req, res) => {
   const result = await items
     .aggregate([
       ...publicItemStages,
+      { $match: { category: { $in: PIZZA_CATEGORIES } } },
       { $sort: { 'vendor.isPremium': -1, createdAt: -1 } },
       { $limit: 6 },
     ])
