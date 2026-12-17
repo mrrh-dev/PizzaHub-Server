@@ -28,25 +28,15 @@ const CATEGORIES = [
 const ITEM_STATUSES = ['pending', 'approved', 'rejected', 'inactive'];
 const FREE_ITEM_LIMIT = 3;
 
+const authUrl = (
+  process.env.BETTER_AUTH_URL ?? 'http://localhost:3000'
+).replace(/\/$/, '');
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 const jwks = createRemoteJWKSet(new URL(`${authUrl}/api/auth/jwks`));
 
 app.use((req, res, next) => {
   req.body ??= {};
   next();
-});
-
-app.use((req, res) => {
-  res.status(404).send({ error: 'Route not found' });
-});
-
-app.use((err, req, res, next) => {
-  if (err.status)
-    return res.status(err.status).send({ error: err.message, code: err.code });
-  console.error(err);
-  res
-    .status(500)
-    .send({ error: 'Something went wrong on our side. Please try again.' });
 });
 
 const client = new MongoClient(process.env.MONGODB_URI);
@@ -552,6 +542,31 @@ const ownedItem = async (req) => {
   return item;
 };
 
+app.get(
+  '/api/vendor/overview',
+  verifyToken,
+  verifyVendor,
+  async (req, res) => {
+    const vendorId = req.user._id;
+    const [totalItems, activeItems, itemsByStatus, ordersByStatus] =
+      await Promise.all([
+        items.countDocuments({ vendorId }),
+        activeItemCount(vendorId),
+        countBy(items, 'status', { vendorId }),
+        countBy(orders, 'status', { vendorId }),
+      ]);
+    res.send({
+      totalItems,
+      activeItems,
+      pendingOrders: ordersByStatus.pending ?? 0,
+      acceptedOrders: ordersByStatus.accepted ?? 0,
+      plan: isPremium(req.user) ? 'premium' : 'free',
+      itemsByStatus,
+      ordersByStatus,
+    });
+  },
+);
+
 app.get('/api/vendor/items', verifyToken, verifyVendor, async (req, res) => {
   res.send(
     await items
@@ -687,13 +702,76 @@ app.get(
   },
 );
 
+// Fallback for when the success redirect lands before the webhook (or the webhook is not forwarded locally).
+// Still verified server-side: the Checkout Session is fetched from Stripe and must be paid and owned by this vendor.
+app.post(
+  '/api/vendor/subscription/confirm',
+  verifyToken,
+  verifyVendor,
+  async (req, res) => {
+    const sessionId = req.body?.sessionId;
+    if (typeof sessionId !== 'string' || !sessionId.startsWith('cs_'))
+      throw bad(400, 'sessionId is required');
+
+    let session;
+    try {
+      session = await stripe.checkout.sessions.retrieve(sessionId, {
+        expand: ['subscription'],
+      });
+    } catch {
+      throw bad(404, 'Checkout session not found');
+    }
+
+    const vendorId = String(req.user._id);
+    const owner = session.metadata?.vendorId ?? session.client_reference_id;
+    if (owner !== vendorId)
+      throw bad(403, 'This checkout session does not belong to your account');
+
+    if (
+      session.mode === 'subscription' &&
+      session.payment_status === 'paid' &&
+      session.subscription
+    ) {
+      const sub =
+        typeof session.subscription === 'string'
+          ? await stripe.subscriptions.retrieve(session.subscription)
+          : session.subscription;
+      await setPremium(vendorId, sub);
+      await saveTransaction({
+        vendorId: oid(vendorId),
+        amount: session.amount_total / 100,
+        currency: session.currency,
+        stripeSessionId: session.id,
+        stripeSubscriptionId: sub.id,
+        stripeInvoiceId: session.invoice ?? `session_${session.id}`,
+        status: 'paid',
+      });
+    }
+
+    const fresh = await users.findOne({ _id: req.user._id });
+    const premium = isPremium(fresh);
+    res.send({
+      plan: premium ? 'premium' : 'free',
+      expiresAt: premium ? fresh.subscriptionExpiresAt : null,
+      cancelling: premium && !!fresh.subscriptionCancelling,
+      activeItems: await activeItemCount(fresh._id),
+      itemLimit: premium ? null : FREE_ITEM_LIMIT,
+      transactions: await transactions
+        .find({ vendorId: fresh._id })
+        .sort({ createdAt: -1 })
+        .limit(10)
+        .toArray(),
+    });
+  },
+);
+
 // The vendor id comes from the verified token, so nobody can start a session for another vendor
 app.post(
   '/api/vendor/subscription/checkout',
   verifyToken,
   verifyVendor,
   async (req, res) => {
-    if (isPremium(req.user) && !req.user.subscriptionCancelling)
+    if (isPremium(req.user))
       throw bad(409, 'You already have an active Premium plan');
     const vendorId = String(req.user._id);
     const session = await stripe.checkout.sessions.create({
@@ -748,8 +826,73 @@ app.post(
   },
 );
 
+app.post(
+  '/api/vendor/subscription/resume',
+  verifyToken,
+  verifyVendor,
+  async (req, res) => {
+    if (!isPremium(req.user) || !req.user.subscriptionCancelling)
+      throw bad(409, 'Your subscription is not scheduled to cancel');
+    const last = await transactions.findOne(
+      { vendorId: req.user._id, status: 'paid' },
+      { sort: { createdAt: -1 } },
+    );
+    if (!last) throw bad(404, 'No subscription found');
+    await stripe.subscriptions.update(last.stripeSubscriptionId, {
+      cancel_at_period_end: false,
+    });
+    await users.updateOne(
+      { _id: req.user._id },
+      { $set: { subscriptionCancelling: false } },
+    );
+    res.send({ cancelling: false });
+  },
+);
+
 // ---------- admin ----------
 const userView = (u) => ({ ...profileView(u), isBlocked: !!u.isBlocked });
+
+app.get(
+  '/api/admin/overview',
+  verifyToken,
+  verifyAdmin,
+  async (req, res) => {
+    const [
+      totalUsers,
+      totalVendors,
+      totalCustomers,
+      totalMenuItems,
+      pendingMenuItems,
+      totalTransactions,
+      revenueRows,
+      itemsByStatus,
+    ] = await Promise.all([
+      users.countDocuments(),
+      users.countDocuments({ role: 'vendor' }),
+      users.countDocuments({ role: 'customer' }),
+      items.countDocuments(),
+      items.countDocuments({ status: 'pending' }),
+      transactions.countDocuments(),
+      transactions
+        .aggregate([
+          { $match: { status: 'paid' } },
+          { $group: { _id: null, total: { $sum: '$amount' } } },
+        ])
+        .toArray(),
+      countBy(items, 'status'),
+    ]);
+    res.send({
+      totalUsers,
+      totalVendors,
+      totalCustomers,
+      totalMenuItems,
+      pendingMenuItems,
+      totalTransactions,
+      revenue: revenueRows[0]?.total ?? 0,
+      itemsByStatus,
+    });
+  },
+);
 
 app.get('/api/admin/users', verifyToken, verifyAdmin, async (req, res) => {
   const { role } = req.query;
@@ -1004,12 +1147,11 @@ async function stripeWebhook(req, res) {
     event.type === 'customer.subscription.updated' &&
     object.metadata.vendorId
   ) {
-    if (['active', 'trialing'].includes(object.status))
-      await setPremium(object.metadata.vendorId, object);
-    else if (
-      ['canceled', 'unpaid', 'incomplete_expired'].includes(object.status)
-    )
-      await setFree(object.metadata.vendorId);
+    const sub = await stripe.subscriptions.retrieve(object.id);
+    if (['active', 'trialing'].includes(sub.status))
+      await setPremium(sub.metadata.vendorId, sub);
+    else if (['canceled', 'unpaid', 'incomplete_expired'].includes(sub.status))
+      await setFree(sub.metadata.vendorId);
   }
 
   // The paid period is over
@@ -1017,12 +1159,14 @@ async function stripeWebhook(req, res) {
     event.type === 'customer.subscription.deleted' &&
     object.metadata.vendorId
   ) {
-    await setFree(object.metadata.vendorId);
+    const latest = await transactions.findOne(
+      { vendorId: oid(object.metadata.vendorId), status: 'paid' },
+      { sort: { createdAt: -1 } },
+    );
+    if (!latest || latest.stripeSubscriptionId === object.id)
+      await setFree(object.metadata.vendorId);
   }
-
-  res.send({ received: true });
 }
-
 app.get('/', (req, res) => {
   res.send({ name: 'PizzaHub API', status: 'ok' });
 });
@@ -1031,6 +1175,20 @@ app.get('/api/health', (req, res) => {
   res.send({ status: 'ok' });
 });
 
-app.listen(port, () => {
-  console.log(`server is running on port ${port}`);
+app.use((req, res) => {
+  res.status(404).send({ error: 'Route not found' });
 });
+
+app.use((err, req, res, next) => {
+  if (err.status)
+    return res.status(err.status).send({ error: err.message, code: err.code });
+  console.error(err);
+  res
+    .status(500)
+    .send({ error: 'Something went wrong on our side. Please try again.' });
+});
+
+if (!process.env.VERCEL) {
+  app.listen(port, () => console.log(`server is running on port ${port}`));
+}
+export default app;
